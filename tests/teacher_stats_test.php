@@ -127,7 +127,7 @@ function build_tarif_fixture(string $path): void
 /* ── Миграция и ключи ── */
 $pdo = get_db();
 init_db($pdo);
-check('user_version = 13', (int)$pdo->query('PRAGMA user_version')->fetchColumn() === 13);
+check('user_version = 14', (int)$pdo->query('PRAGMA user_version')->fetchColumn() === 14);
 $hasArchive = (int)$pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schedule_archive'")->fetchColumn();
 check('таблица schedule_archive создана', $hasArchive === 1);
 $hasTarif = (int)$pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tarification'")->fetchColumn();

@@ -141,17 +141,30 @@ function init_db(PDO $pdo): void
     // 13 = даты расписания/архива/истории выровнены по дню недели: опечатка
     //     в названии листа («СБ 6.12» при субботе 5.12) больше не ставит
     //     уроки на соседний день/воскресенье.
+    // 14 = last_dates источников пересобраны из БД-архива, а даты архивных
+    //     недель активных источников, снесённые автоочисткой после v13,
+    //     возвращены в расписание.
     $ver = (int)$pdo->query('PRAGMA user_version')->fetchColumn();
+    if ($ver >= 14) {
+        $inited[$key] = true;
+        return;
+    }
     if ($ver >= 13) {
+        // БД уже инициализирована: полный набор миграций ниже не идемпотентен
+        // (например, migrate_edits_parallel_group размножает правки), поэтому
+        // для v13 → v14 выполняем только новую миграцию.
+        migrate_repair_source_dates($pdo);
+        $pdo->exec('PRAGMA user_version = 14');
         $inited[$key] = true;
         return;
     }
     if ($ver >= 12) {
         // БД уже инициализирована: полный набор миграций ниже не идемпотентен
         // (например, migrate_edits_parallel_group размножает правки), поэтому
-        // для v12 → v13 выполняем только новую миграцию дат.
+        // для v12 → v14 выполняем только новые миграции.
         migrate_realign_dates($pdo);
-        $pdo->exec('PRAGMA user_version = 13');
+        migrate_repair_source_dates($pdo);
+        $pdo->exec('PRAGMA user_version = 14');
         $inited[$key] = true;
         return;
     }
@@ -257,10 +270,11 @@ function init_db(PDO $pdo): void
     migrate_tarification($pdo);
     migrate_unique_lessons($pdo);
     migrate_realign_dates($pdo);
+    migrate_repair_source_dates($pdo);
 
     // Поднять версию схемы (после UTC-миграции, чтобы она успела отработать на старых БД)
-    if ((int)$pdo->query('PRAGMA user_version')->fetchColumn() < 13) {
-        $pdo->exec('PRAGMA user_version = 13');
+    if ((int)$pdo->query('PRAGMA user_version')->fetchColumn() < 14) {
+        $pdo->exec('PRAGMA user_version = 14');
     }
 
     $inited[$key] = true;
@@ -697,6 +711,133 @@ function migrate_realign_dates(PDO $pdo): void
         if ($new_date !== (string)$row['date']) {
             $upd->execute([$new_date, $row['id']]);
         }
+    }
+}
+
+/**
+ * Миграция v13 → v14: восстанавливает даты, снесённые автоочисткой после
+ * выравнивания дат (v13).
+ *
+ * Выравнивание меняет даты в расписании (например, 12-03 → 12-02), но
+ * schedule_sources.last_dates остаются прежними. cleanup_stale_dates() видит
+ * «новую» дату как чужую и удаляет её. Здесь last_dates пересобираются из
+ * БД-архива, а отсутствующие в schedule даты архивных недель активных
+ * источников возвращаются: архив полностью заменяется при каждом импорте,
+ * поэтому не содержит дат, удалённых из актуального файла.
+ */
+function migrate_repair_source_dates(PDO $pdo): void
+{
+    // 1. last_dates = даты последнего полного импорта источника (БД-архив).
+    $upd = $pdo->prepare("UPDATE schedule_sources SET last_dates = ? WHERE id = ?");
+    foreach ($pdo->query("SELECT id FROM schedule_sources")->fetchAll(PDO::FETCH_COLUMN) as $id) {
+        $stmt = $pdo->prepare("SELECT DISTINCT date FROM schedule_archive WHERE source_id = ? ORDER BY date");
+        $stmt->execute([(int)$id]);
+        $dates = array_values(array_filter($stmt->fetchAll(PDO::FETCH_COLUMN)));
+        if (!empty($dates)) {
+            $upd->execute([json_encode($dates), (int)$id]);
+        }
+    }
+
+    // 2. Возвращаем в schedule даты архива активных источников, которых там нет.
+    $rows = $pdo->query(
+        "SELECT a.*, s.last_imported_at
+         FROM schedule_archive a
+         JOIN schedule_sources s ON s.id = a.source_id
+         WHERE s.is_active = 1
+           AND a.date NOT IN (SELECT date FROM schedule)
+         ORDER BY a.date, a.class_name, a.time_start, a.lesson_num, a.id"
+    )->fetchAll(PDO::FETCH_ASSOC);
+    if (empty($rows)) {
+        return;
+    }
+
+    // Схлопываем дубликаты слотов (свежая запись важнее) — как в
+    // restore_schedule_from_archive().
+    $by_date = [];
+    foreach ($rows as $r) {
+        $key = implode("\x1F", [
+            $r['date'], $r['class_name'], $r['lesson_num'],
+            $r['time_start'], (string)($r['parallel_group'] ?? ''),
+        ]);
+        if (!isset($by_date[$r['date']][$key])) {
+            $by_date[$r['date']][$key] = $r;
+            continue;
+        }
+        $prev = $by_date[$r['date']][$key];
+        if ((string)$r['archived_at'] > (string)$prev['archived_at']
+            || ((string)$r['archived_at'] === (string)$prev['archived_at'] && (int)$r['id'] > (int)$prev['id'])) {
+            $by_date[$r['date']][$key] = $r;
+        }
+    }
+
+    $weekday_short = [1 => 'ПН', 2 => 'ВТ', 3 => 'СР', 4 => 'ЧТ', 5 => 'ПТ', 6 => 'СБ', 7 => 'ВС'];
+
+    $ins = $pdo->prepare(
+        "INSERT INTO schedule
+            (sheet_name, date, day_of_week, class_name, lesson_num, time_start,
+             time_end, subject, teacher, room, parallel_group, imported_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    );
+    // Возврат уроков фиксируем в истории, чтобы страница «Изменения
+    // расписания» не показывала удаление без последующего добавления.
+    $hist = $pdo->prepare(
+        "INSERT INTO schedule_history
+            (version, change_type, date, day_of_week, class_name, lesson_num,
+             time_start, time_end, subject, teacher, room, old_room, parallel_group, changed_at)
+         VALUES (?, 'added', ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)"
+    );
+
+    $now = gmdate('Y-m-d H:i:s');
+
+    $pdo->exec('SAVEPOINT repair_source_dates');
+    try {
+        $version = (int)$pdo->query("SELECT COALESCE(MAX(version), 0) + 1 FROM schedule_history")->fetchColumn();
+        foreach ($by_date as $date => $lessons) {
+            $dt = DateTime::createFromFormat('Y-m-d', (string)$date);
+            $short = ($dt && $dt->format('Y-m-d') === $date)
+                ? ($weekday_short[(int)$dt->format('N')] ?? '')
+                : '';
+            $sheet_name = trim($short . ' ' . ($dt ? $dt->format('d.m') : ''));
+
+            foreach ($lessons as $l) {
+                $imported_at = (string)($l['last_imported_at'] ?? '') !== ''
+                    ? (string)$l['last_imported_at']
+                    : ((string)($l['archived_at'] ?? '') !== '' ? (string)$l['archived_at'] : $now);
+                $ins->execute([
+                    $sheet_name,
+                    (string)$l['date'],
+                    (string)$l['day_of_week'],
+                    (string)$l['class_name'],
+                    (int)$l['lesson_num'],
+                    (string)$l['time_start'],
+                    (string)$l['time_end'],
+                    (string)$l['subject'],
+                    (string)$l['teacher'],
+                    (string)($l['room'] ?? ''),
+                    (string)($l['parallel_group'] ?? ''),
+                    $imported_at,
+                ]);
+                $hist->execute([
+                    $version,
+                    (string)$l['date'],
+                    (string)$l['day_of_week'],
+                    (string)$l['class_name'],
+                    (int)$l['lesson_num'],
+                    (string)$l['time_start'],
+                    (string)$l['time_end'],
+                    (string)$l['subject'],
+                    (string)$l['teacher'],
+                    (string)($l['room'] ?? ''),
+                    (string)($l['parallel_group'] ?? ''),
+                    $now,
+                ]);
+            }
+        }
+        $pdo->exec('RELEASE repair_source_dates');
+    } catch (Throwable $e) {
+        $pdo->exec('ROLLBACK TO repair_source_dates');
+        $pdo->exec('RELEASE repair_source_dates');
+        throw $e;
     }
 }
 
