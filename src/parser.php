@@ -457,6 +457,46 @@ function parse_lesson_cell(string $cell): ?array
     ];
 }
 
+/**
+ * Номер дня недели по русскому названию (ISO: 1 — понедельник … 7 — воскресенье).
+ * 0 — день не распознан.
+ */
+function sheet_weekday_number(string $day_of_week): int
+{
+    static $map = [
+        'понедельник' => 1, 'вторник' => 2, 'среда' => 3, 'четверг' => 4,
+        'пятница' => 5,     'суббота' => 6,  'воскресенье' => 7,
+    ];
+    return $map[mb_strtolower(trim($day_of_week))] ?? 0;
+}
+
+/**
+ * Сдвигает дату на тот же день недели внутри той же недели (пн–вс).
+ *
+ * В названиях листов источника встречаются опечатки: «СР 3.12», хотя среда —
+ * 2.12, из-за чего уроки попадают на соседние дни, а «СБ 6.12» оказывается
+ * в воскресенье. День недели в названии листа считаем приоритетным.
+ * Если день не распознан или дата некорректна — возвращаем дату как есть.
+ */
+function align_date_to_weekday(string $date, string $day_of_week): string
+{
+    $want = sheet_weekday_number($day_of_week);
+    if ($date === '' || $want === 0) {
+        return $date;
+    }
+
+    $dt = DateTime::createFromFormat('!Y-m-d', $date);
+    if (!$dt || $dt->format('Y-m-d') !== $date) {
+        return $date;
+    }
+
+    $diff = $want - (int)$dt->format('N');
+    if ($diff !== 0) {
+        $dt->modify(($diff > 0 ? '+' : '') . $diff . ' days');
+    }
+    return $dt->format('Y-m-d');
+}
+
 function parse_sheet_date(string $sheet_name): array
 {
     $day_map = [
@@ -518,6 +558,9 @@ function parse_sheet_date(string $sheet_name): array
             return ['date' => '', 'day_of_week' => $day_of_week];
         }
         $date = $candidate;
+        // День недели из названия листа приоритетнее цифр даты: опечатка
+        // вроде «СБ 6.12» (суббота — 5.12) иначе ставит уроки на воскресенье.
+        $date = align_date_to_weekday($date, $day_of_week);
     } else {
         $date = '';
     }

@@ -32,7 +32,7 @@ if ($pdo === null) {
 }
 init_db($pdo);
 
-check('новая БД: user_version = 12', (int)$pdo->query('PRAGMA user_version')->fetchColumn() === 12);
+check('новая БД: user_version = 13', (int)$pdo->query('PRAGMA user_version')->fetchColumn() === 13);
 
 $cols = $pdo->query("PRAGMA table_info(schedule_sources)")->fetchAll(PDO::FETCH_COLUMN, 1);
 check('есть backoff_level', in_array('backoff_level', $cols, true));

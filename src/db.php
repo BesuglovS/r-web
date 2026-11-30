@@ -138,8 +138,20 @@ function init_db(PDO $pdo): void
     // 12 = + backoff-поля в schedule_sources (backoff_level, backoff_until):
     //     после HTTP 429 источник временно не опрашивается (экспоненциальная
     //     пауза), чтобы не продлевать rate-limit Яндекса.
+    // 13 = даты расписания/архива/истории выровнены по дню недели: опечатка
+    //     в названии листа («СБ 6.12» при субботе 5.12) больше не ставит
+    //     уроки на соседний день/воскресенье.
     $ver = (int)$pdo->query('PRAGMA user_version')->fetchColumn();
+    if ($ver >= 13) {
+        $inited[$key] = true;
+        return;
+    }
     if ($ver >= 12) {
+        // БД уже инициализирована: полный набор миграций ниже не идемпотентен
+        // (например, migrate_edits_parallel_group размножает правки), поэтому
+        // для v12 → v13 выполняем только новую миграцию дат.
+        migrate_realign_dates($pdo);
+        $pdo->exec('PRAGMA user_version = 13');
         $inited[$key] = true;
         return;
     }
@@ -244,10 +256,11 @@ function init_db(PDO $pdo): void
     migrate_schedule_archive($pdo);
     migrate_tarification($pdo);
     migrate_unique_lessons($pdo);
+    migrate_realign_dates($pdo);
 
     // Поднять версию схемы (после UTC-миграции, чтобы она успела отработать на старых БД)
-    if ((int)$pdo->query('PRAGMA user_version')->fetchColumn() < 12) {
-        $pdo->exec('PRAGMA user_version = 12');
+    if ((int)$pdo->query('PRAGMA user_version')->fetchColumn() < 13) {
+        $pdo->exec('PRAGMA user_version = 13');
     }
 
     $inited[$key] = true;
@@ -593,6 +606,98 @@ function migrate_unique_lessons(PDO $pdo): void
                                 time_end, subject, teacher, room,
                                 IFNULL(parallel_group, ''))
     ");
+}
+
+/**
+ * Миграция v11 → v12: выравнивает уже записанные даты по дню недели.
+ *
+ * В названиях листов источника встречаются опечатки: «СР 3.12», хотя среда —
+ * 2.12, из-за чего уроки сдвигаются на соседние дни, а «СБ 6.12» попадает
+ * в воскресенье. День недели из названия листа считаем приоритетным — так же,
+ * как это теперь делает parse_sheet_date() при импорте. Здесь исправляются
+ * строки, попавшие в БД до обновления: расписание, БД-архив и история.
+ *
+ * Идемпотентна: повторный запуск не находит несовпадений.
+ */
+function migrate_realign_dates(PDO $pdo): void
+{
+    require_once __DIR__ . '/parser.php';
+
+    $days = ['понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье'];
+    $day_case = "CASE day_of_week\n"
+        . "  WHEN 'понедельник' THEN '1'\n"
+        . "  WHEN 'вторник' THEN '2'\n"
+        . "  WHEN 'среда' THEN '3'\n"
+        . "  WHEN 'четверг' THEN '4'\n"
+        . "  WHEN 'пятница' THEN '5'\n"
+        . "  WHEN 'суббота' THEN '6'\n"
+        . "  WHEN 'воскресенье' THEN '0'\n"
+        . "END";
+    $in_placeholders = implode(', ', array_fill(0, count($days), '?'));
+    $where = "day_of_week IN ($in_placeholders)"
+        . " AND strftime('%w', date) <> ($day_case)";
+
+    $short = [
+        'понедельник' => 'пн', 'вторник' => 'вт', 'среда' => 'ср', 'четверг' => 'чт',
+        'пятница' => 'пт', 'суббота' => 'сб', 'воскресенье' => 'вс',
+    ];
+
+    // 1. Расписание и БД-архив: удаляем строки с ошибочной датой и возвращаем
+    //    их на правильную. OR IGNORE — на случай совпадения слота.
+    foreach (['schedule', 'schedule_archive'] as $table) {
+        $stmt = $pdo->prepare("SELECT * FROM $table WHERE $where ORDER BY date, id");
+        $stmt->execute($days);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        if (empty($rows)) {
+            continue;
+        }
+
+        $pdo->exec('SAVEPOINT realign_dates');
+        try {
+            $del = $pdo->prepare("DELETE FROM $table WHERE id = ?");
+            foreach ($rows as $row) {
+                $del->execute([$row['id']]);
+            }
+
+            foreach ($rows as $row) {
+                $new_date = align_date_to_weekday((string)$row['date'], (string)$row['day_of_week']);
+                if ($new_date === (string)$row['date']) {
+                    continue;
+                }
+                $row['date'] = $new_date;
+                if ($table === 'schedule') {
+                    // Название листа тоже приводим к правильной дате, иначе
+                    // админка показывает «ср 3.12» у урока 2.12.
+                    $dt = DateTime::createFromFormat('!Y-m-d', $new_date);
+                    $dw = mb_strtolower((string)$row['day_of_week']);
+                    $row['sheet_name'] = ($short[$dw] ?? $dw) . ' ' . ($dt ? $dt->format('j.n') : '');
+                }
+
+                $cols = array_keys($row);
+                $ins = $pdo->prepare(
+                    "INSERT OR IGNORE INTO $table (" . implode(', ', $cols) . ')'
+                    . ' VALUES (' . implode(', ', array_fill(0, count($cols), '?')) . ')'
+                );
+                $ins->execute(array_values($row));
+            }
+            $pdo->exec('RELEASE realign_dates');
+        } catch (Throwable $e) {
+            $pdo->exec('ROLLBACK TO realign_dates');
+            $pdo->exec('RELEASE realign_dates');
+            throw $e;
+        }
+    }
+
+    // 2. История изменений — чтобы страница не показывала сдвинутые дни.
+    $stmt = $pdo->prepare("SELECT id, date, day_of_week FROM schedule_history WHERE $where");
+    $stmt->execute($days);
+    $upd = $pdo->prepare("UPDATE schedule_history SET date = ? WHERE id = ?");
+    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        $new_date = align_date_to_weekday((string)$row['date'], (string)$row['day_of_week']);
+        if ($new_date !== (string)$row['date']) {
+            $upd->execute([$new_date, $row['id']]);
+        }
+    }
 }
 
 /**

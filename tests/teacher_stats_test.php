@@ -44,11 +44,11 @@ function cell_xml(string $ref, string $value, bool $shared = true): string
 }
 
 /**
- * Лист «ПН 02.09», два класса (A–D = 5А, E–H = 5Б):
+ * Лист «ПН <дата понедельника>», два класса (A–D = 5А, E–H = 5Б):
  *   Иванов: Математика в 5А и 5Б (весь класс), Русский в 5А в группах 1.1 и 2.1.
  *   Петров: Физика в 5А. Смирнов: История в 5Б. Итого 6 уроков.
  */
-function build_stats_fixture(string $path): void
+function build_stats_fixture(string $path, string $sheet_name): void
 {
     $strings = [
         0 => 'ПОНЕДЕЛЬНИК', 1 => '5А', 2 => '08:00-08:40', 3 => '09:00-10:00',
@@ -69,7 +69,7 @@ function build_stats_fixture(string $path): void
     $shared .= '</sst>';
     $workbook = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         . '<workbook xmlns="' . NS_MAIN . '" xmlns:r="' . NS_REL . '"><sheets>'
-        . '<sheet name="ПН 02.09" sheetId="1" r:id="rId1"/></sheets></workbook>';
+        . '<sheet name="' . $sheet_name . '" sheetId="1" r:id="rId1"/></sheets></workbook>';
     $rels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         . '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
         . '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
@@ -127,7 +127,7 @@ function build_tarif_fixture(string $path): void
 /* ── Миграция и ключи ── */
 $pdo = get_db();
 init_db($pdo);
-check('user_version = 12', (int)$pdo->query('PRAGMA user_version')->fetchColumn() === 12);
+check('user_version = 13', (int)$pdo->query('PRAGMA user_version')->fetchColumn() === 13);
 $hasArchive = (int)$pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schedule_archive'")->fetchColumn();
 check('таблица schedule_archive создана', $hasArchive === 1);
 $hasTarif = (int)$pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tarification'")->fetchColumn();
@@ -142,7 +142,8 @@ check('заголовок без источника', stats_week_label_from_date
 
 /* ── Бэкфилл из файла в БД ── */
 echo "backfill_archive_from_files:\n";
-build_stats_fixture($tmp . '/archive/1_test_2026-09-02_2026-09-02.xlsx');
+$fixture_monday = (new DateTime('now', new DateTimeZone('Europe/Samara')))->modify('monday this week');
+build_stats_fixture($tmp . '/archive/1_test_2026-09-02_2026-09-02.xlsx', 'ПН ' . $fixture_monday->format('j.n'));
 $res = backfill_archive_from_files($pdo);
 check('бэкфилл: 1 неделя', ($res['weeks'] ?? 0) === 1);
 check('бэкфилл: 6 уроков', ($res['lessons'] ?? 0) === 6);
@@ -154,7 +155,7 @@ echo "collect_teacher_stats (из БД):\n";
 $s = collect_teacher_stats($pdo);
 check('одна неделя', count($s['weeks']) === 1);
 check('уроков всего 6', $s['total']['lessons'] === 6);
-check('label недели', ($s['weeks'][0]['label'] ?? '') === '#1 02.09');
+check('label недели', ($s['weeks'][0]['label'] ?? '') === '#1 ' . $fixture_monday->format('d.m'));
 check('Иванов: 4 урока', ($s['matrix']['Иванов']['s1'] ?? 0) === 4);
 check('Петров: 1 урок', ($s['matrix']['Петров']['s1'] ?? 0) === 1);
 check('Смирнов: 1 урок', ($s['matrix']['Смирнов']['s1'] ?? 0) === 1);

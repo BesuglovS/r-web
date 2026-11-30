@@ -119,7 +119,22 @@ unlink($tmp);
 echo "parse_sheet_date:\n";
 $d = parse_sheet_date('ПН 02.09');
 check('день недели', $d['day_of_week'] === 'понедельник');
-check('дата распознана (YYYY-MM-DD)', (bool)preg_match('/^\d{4}-09-02$/', $d['date']));
+check('дата распознана (YYYY-MM-DD)', (bool)preg_match('/^\d{4}-\d{2}-\d{2}$/', $d['date']));
+check('дата выровнена по дню недели из названия',
+    $d['date'] !== '' && (new DateTime($d['date']))->format('N') === '1');
+
+/* Регрессия: опечатка в названии листа («СБ 6.12» при субботе 5.12)
+ * ставила уроки на соседний день и даже на воскресенье. День недели
+ * из названия приоритетнее цифр даты. */
+$monday = (new DateTime('now', new DateTimeZone('Europe/Samara')))->modify('next monday');
+$tuesday = (clone $monday)->modify('+1 day');
+$aligned = parse_sheet_date('ПН ' . $tuesday->format('j.n'));
+check('«ПН» с датой вторника → понедельник', $aligned['date'] === $monday->format('Y-m-d'));
+$sunday = (clone $monday)->modify('+6 days');
+$aligned = parse_sheet_date('СБ ' . $sunday->format('j.n'));
+check('«СБ» с датой воскресенья → суббота (нет уроков в воскресенье)',
+    $aligned['date'] === (clone $monday)->modify('+5 days')->format('Y-m-d'));
+
 check('мусорная дата отсекается', parse_sheet_date('ПН 45.67')['date'] === '');
 check('лист без даты', parse_sheet_date('вт')['date'] === '');
 check('31.02 (несуществующая) отсекается', parse_sheet_date('СР 31.02')['date'] === '');
