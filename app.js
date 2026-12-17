@@ -71,7 +71,7 @@ function renderCards(lessons, mode, nowStatus) {
             : esc(l.class_name);
 
         let cls = 'lesson';
-        if (nowStatus && nowStatus.type === 'now' && nowStatus.index === i) cls += ' lesson-now';
+        if (nowStatus && nowStatus.type === 'now' && nowStatus.indices.includes(i)) cls += ' lesson-now';
 
         h += `<div class="${cls}">
             <div class="lesson-num">${esc(String(l.lesson_num))}</div>
@@ -106,7 +106,7 @@ function renderTable(lessons, mode, nowStatus) {
         const l = lessons[i];
         const subj = esc(l.subject) + (l.parallel_group ? ` <span class="group">(${esc(l.parallel_group)})</span>` : '');
         let rowCls = '';
-        if (nowStatus && nowStatus.type === 'now' && nowStatus.index === i) rowCls = ' class="row-now"';
+        if (nowStatus && nowStatus.type === 'now' && nowStatus.indices.includes(i)) rowCls = ' class="row-now"';
         h += `<tr${rowCls}>`;
         h += `<td class="col-num">${esc(String(l.lesson_num))}</td>`;
         h += `<td class="col-time">${esc(l.time_start)}–${esc(l.time_end)}</td>`;
@@ -167,11 +167,12 @@ function getCurrentStatus(lessons) {
     const now = new Date();
     const hm = now.getHours().toString().padStart(2,'0') + ':' + now.getMinutes().toString().padStart(2,'0');
 
+    // Текущий урок может идти сразу у нескольких строк (параллельные подгруппы класса)
+    const indices = [];
     for (let i = 0; i < lessons.length; i++) {
-        if (hm >= lessons[i].time_start && hm < lessons[i].time_end) {
-            return { type: 'now', index: i };
-        }
+        if (hm >= lessons[i].time_start && hm < lessons[i].time_end) indices.push(i);
     }
+    if (indices.length) return { type: 'now', indices };
     for (let i = 0; i < lessons.length - 1; i++) {
         if (hm >= lessons[i].time_end && hm < lessons[i + 1].time_start) {
             return { type: 'break', after: i };
