@@ -232,6 +232,21 @@ function apply_edits(array $base_rows, array $edits, array $filter = []): array
         $out[] = schedule_add_to_row($e);
     }
 
+    // Фильтр применяется к эффективным строкам после наложения правок:
+    // правка может сменить преподавателя, поэтому исходный SQL-фильтр по
+    // s.teacher недостаточен (урок оставался бы и у старого учителя).
+    $f_date = (string)($filter['date'] ?? '');
+    $f_class = (string)($filter['class'] ?? '');
+    $f_teacher = (string)($filter['teacher'] ?? '');
+    if ($f_date !== '' || $f_class !== '' || $f_teacher !== '') {
+        $out = array_values(array_filter($out, function ($row) use ($f_date, $f_class, $f_teacher) {
+            if ($f_date !== '' && (string)($row['date'] ?? '') !== $f_date) return false;
+            if ($f_class !== '' && (string)($row['class_name'] ?? '') !== $f_class) return false;
+            if ($f_teacher !== '' && (string)($row['teacher'] ?? '') !== $f_teacher) return false;
+            return true;
+        }));
+    }
+
     usort($out, function ($a, $b) {
         return [$a['date'], $a['time_start'], $a['lesson_num'], $a['class_name']]
             <=> [$b['date'], $b['time_start'], $b['lesson_num'], $b['class_name']];

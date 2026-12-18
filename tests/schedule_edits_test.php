@@ -256,6 +256,25 @@ if ($byG['1'] !== '100' || $byG['2'] !== '103') {
 }
 echo "разные подгруппы: правка одной не трогает другую — OK\n";
 
+// Смена преподавателя правкой: урок не остаётся у старого учителя
+$pdo->prepare("INSERT INTO schedule (sheet_name, date, day_of_week, class_name, lesson_num,
+    time_start, time_end, subject, teacher, room, parallel_group, imported_at)
+    VALUES ('ЧТ 17.09','2026-09-17','четверг','10А',8,'14:00','14:45','История','Гридасова А.А.','204',NULL,'2026-09-16 08:00:00')")->execute();
+save_edit($pdo, [
+    'date' => '2026-09-17', 'class_name' => '10А', 'change_type' => 'edit',
+    'base_lesson_num' => 8, 'base_time_start' => '14:00', 'base_parallel_group' => '',
+    'lesson_num' => 8, 'teacher' => 'Безуглова С.В.',
+]);
+$baseRows = $pdo->query("SELECT * FROM schedule WHERE date='2026-09-17' AND class_name='10А'")->fetchAll(PDO::FETCH_ASSOC);
+$edits = get_edits($pdo, '2026-09-17', '10А');
+$oldRows = apply_edits($baseRows, $edits, ['date' => '2026-09-17', 'teacher' => 'Гридасова А.А.']);
+$newRows = apply_edits($baseRows, $edits, ['date' => '2026-09-17', 'teacher' => 'Безуглова С.В.']);
+if (count($oldRows) !== 0 || count($newRows) !== 1 || $newRows[0]['teacher'] !== 'Безуглова С.В.') {
+    fwrite(STDERR, "FAIL teacher reassignment: " . json_encode([$oldRows, $newRows], JSON_UNESCAPED_UNICODE) . "\n");
+    exit(1);
+}
+echo "смена учителя: у старого урок исчез, у нового есть — OK\n";
+
 // Валидация
 try {
     save_edit($pdo, ['date' => '2026-09-15', 'class_name' => '7А', 'change_type' => 'add', 'lesson_num' => 0, 'subject' => 'X']);
