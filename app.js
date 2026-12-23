@@ -102,25 +102,47 @@ function renderTable(lessons, mode, nowStatus) {
     }
     h += '<th class="col-room">Каб.</th>';
     h += '</tr></thead><tbody>';
+    const nowIdx = new Set(nowStatus && nowStatus.type === 'now' ? nowStatus.indices : []);
     for (let i = 0; i < lessons.length; i++) {
-        const l = lessons[i];
-        const subj = esc(l.subject) + (l.parallel_group ? ` <span class="group">(${esc(l.parallel_group)})</span>` : '');
-        let rowCls = '';
-        if (nowStatus && nowStatus.type === 'now' && nowStatus.indices.includes(i)) rowCls = ' class="row-now"';
-        h += `<tr${rowCls}>`;
-        h += `<td class="col-num">${esc(String(l.lesson_num))}</td>`;
-        h += `<td class="col-time">${esc(l.time_start)}–${esc(l.time_end)}</td>`;
-        h += `<td class="col-subject">${subj}</td>`;
+        const first = lessons[i];
+        // В расписании учеников параллельные подгруппы одного слота
+        // (одинаковый номер, время начала и окончания) показываем одной строкой.
+        const group = [first];
         if (mode === 'time') {
-            h += `<td class="col-extra">${esc(l.teacher)}</td>`;
-        } else {
-            h += `<td>${esc(l.class_name)}</td>`;
+            for (let j = i + 1; j < lessons.length; j++) {
+                const n = lessons[j];
+                if (n.lesson_num !== first.lesson_num
+                    || n.time_start !== first.time_start
+                    || n.time_end !== first.time_end) break;
+                group.push(n);
+            }
         }
-        h += `<td class="col-room${l.room_corrected ? ' room-corrected' : ''}"${l.room_corrected ? ' title="Аудитория изменена администратором"' : ''}>${esc(l.room)}</td></tr>`;
+        const lastIdx = i + group.length - 1;
+        const isNow = group.some((_, k) => nowIdx.has(i + k));
+        const rowCls = isNow ? ' class="row-now"' : '';
+        const subj = (l) => esc(l.subject) + (l.parallel_group ? ` <span class="group">(${esc(l.parallel_group)})</span>` : '');
+        h += `<tr${rowCls}>`;
+        h += `<td class="col-num">${esc(String(first.lesson_num))}</td>`;
+        h += `<td class="col-time">${esc(first.time_start)}–${esc(first.time_end)}</td>`;
+        if (group.length > 1) {
+            h += `<td class="col-subject"><div class="pair-cell">${group.map(l => `<div class="pair-item">${subj(l)}</div>`).join('')}</div></td>`;
+            h += `<td class="col-extra"><div class="pair-cell">${group.map(l => `<div class="pair-item">${esc(l.teacher)}</div>`).join('')}</div></td>`;
+            h += `<td class="col-room"><div class="pair-cell">${group.map(l => `<div class="pair-item${l.room_corrected ? ' room-corrected' : ''}"${l.room_corrected ? ' title="Аудитория изменена администратором"' : ''}>${esc(l.room)}</div>`).join('')}</div></td>`;
+        } else {
+            h += `<td class="col-subject">${subj(first)}</td>`;
+            if (mode === 'time') {
+                h += `<td class="col-extra">${esc(first.teacher)}</td>`;
+            } else {
+                h += `<td>${esc(first.class_name)}</td>`;
+            }
+            h += `<td class="col-room${first.room_corrected ? ' room-corrected' : ''}"${first.room_corrected ? ' title="Аудитория изменена администратором"' : ''}>${esc(first.room)}</td>`;
+        }
+        h += '</tr>';
 
-        if (nowStatus && nowStatus.type === 'break' && nowStatus.after === i) {
+        if (nowStatus && nowStatus.type === 'break' && nowStatus.after >= i && nowStatus.after <= lastIdx) {
             h += `<tr class="row-break"><td colspan="5"><div class="break-now">сейчас перерыв</div></td></tr>`;
         }
+        i = lastIdx;
     }
     if (nowStatus && nowStatus.type === 'done') {
         h += `<tr class="row-done"><td colspan="5"><div class="day-done">все уроки прошли</div></td></tr>`;
